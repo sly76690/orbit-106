@@ -1,5 +1,51 @@
 #pragma once
 #include "OscillatorBank.h"
+#include <unordered_map>
+// A frozen copy of every parameter, read in place of the panel by a second sound (the sequence's own sound in LIVE).
+struct ParamLayer {
+ using Snapshot=std::array<float,512>;
+ void build(AudioProcessorValueTreeState& s,const Array<AudioProcessorParameter*>& all){index.clear();int n=0;
+  for(auto* base:all)if(auto* p=dynamic_cast<RangedAudioParameter*>(base))if(auto* a=s.getRawParameterValue(p->paramID)){jassert(n<int(Snapshot{}.size()));index[a]=n++;}
+  values.reset(new std::atomic<float>[size_t(jmax(1,n))]);capture();}
+ Snapshot panel() const {Snapshot result{};for(const auto& [a,i]:index)result[size_t(i)]=a->load();return result;}
+ void capture(){apply(panel());} // one writer: the audio thread after construction
+ void assign(Snapshot& data,const std::atomic<float>* a,float value) const {const auto it=index.find(a);if(it!=index.end())data[size_t(it->second)]=value;}
+ float get(const std::atomic<float>* a) const {const auto it=index.find(a);return it==index.end()?a->load():values[size_t(it->second)].load();}
+ float get(const Snapshot& data,const std::atomic<float>* a) const {const auto it=index.find(a);return it==index.end()?a->load():data[size_t(it->second)];}
+ // Restore at a block boundary, never halfway through a voice. No allocation or wait on audio.
+ void queue(const Snapshot& data,bool live){const SpinLock::ScopedLockType lock(pendingLock);pending=data;pendingLive=live;hasPending=true;}
+ bool applyPending(bool& live){const SpinLock::ScopedTryLockType lock(pendingLock);if(!lock.isLocked()||!hasPending)return false;apply(pending);live=pendingLive;hasPending=false;return true;}
+ Snapshot forSave(bool& queued,bool& live) const {
+  {const SpinLock::ScopedLockType lock(pendingLock);queued=hasPending;live=pendingLive;if(queued)return pending;}
+  // A session save may overlap LIVE activation; retry on the saving thread only.
+  Snapshot result{};for(;;){const auto before=revision.load();if(before&1u)continue;
+   for(const auto& entry:index)result[size_t(entry.second)]=values[size_t(entry.second)].load();
+   if(before==revision.load())return result;}
+ }
+private:
+ void apply(const Snapshot& data){revision.fetch_add(1);for(const auto& entry:index)values[size_t(entry.second)].store(data[size_t(entry.second)]);revision.fetch_add(1);}
+ std::unordered_map<const std::atomic<float>*,int> index;std::unique_ptr<std::atomic<float>[]> values;
+ std::atomic<unsigned> revision{0};mutable SpinLock pendingLock;Snapshot pending{};bool hasPending=false,pendingLive=false;
+};
+// Parameter objects and their atomics live as long as the processor. Cache their
+// addresses once; automation still reads the same atomics at the same call sites.
+// Fixed storage and literal-key hashing avoid APVTS tree/string lookups during audio.
+class ParameterReadCache {
+public:
+ explicit ParameterReadCache(AudioProcessorValueTreeState& owner):state(owner){
+  for(auto* base:state.processor.getParameters())if(auto* p=dynamic_cast<RangedAudioParameter*>(base)){
+   size_t slot=hash(p->paramID.toRawUTF8());for(size_t probe=0;probe<entries.size();++probe,slot=(slot+1)&mask)if(entries[slot].raw==nullptr){entries[slot]={p->paramID,state.getRawParameterValue(p->paramID)};break;}
+  }
+ }
+ const std::atomic<float>* get(const char* key) const {
+  size_t slot=hash(key);for(size_t probe=0;probe<entries.size();++probe,slot=(slot+1)&mask){const auto& entry=entries[slot];if(entry.raw==nullptr)break;if(entry.id==key)return entry.raw;}
+  return state.getRawParameterValue(key); // also handles a future parameter beyond the cache capacity
+ }
+private:
+ static constexpr size_t mask=255;
+ static constexpr size_t hash(const char* key){unsigned value=2166136261u;while(*key){value=(value^static_cast<unsigned char>(*key++))*16777619u;}return value&mask;}
+ struct Entry{String id;const std::atomic<float>* raw=nullptr;};std::array<Entry,mask+1> entries{};AudioProcessorValueTreeState& state;
+};
 // Envelope with curved segments, shaped like the charge and discharge of a capacitor rather than
 // straight lines. Attack bends towards a target above full level, so it rises fast then eases in and
 // still arrives at full level in the set time. Decay and release fall quickly at first and then
@@ -107,9 +153,9 @@ struct HalfBand {
 };
 class Voice : public SynthesiserVoice {
 public:
- Voice(AudioProcessorValueTreeState& s,GlideMemory& previous,const ModulationBus& shared) : state(s),previousPitch(previous),bus(shared) {}
+ Voice(AudioProcessorValueTreeState& s,GlideMemory& previous,const ModulationBus& shared,const ParamLayer* frozen=nullptr) : state(s),parameterReads(s),previousPitch(previous),bus(shared),layer(frozen) {}
  bool canPlaySound(SynthesiserSound* s) override { return dynamic_cast<Sound*>(s)!=nullptr; }
- float p(const char* key) const {return state.getRawParameterValue(key)->load();}
+ float p(const char* key) const {const auto* a=parameterReads.get(key);return layer!=nullptr?layer->get(a):a->load();} // LIVE: the sequence's sound reads its frozen copy
  void setVoiceIndex(int index){oscillators.setVoiceIndex(index);
   // Fixed per-voice differences, balanced over the eight voices so that the instrument as a whole stays centred.
   static constexpr float cutoffs[8]={.2f,-.6f,.5f,-.9f,.75f,-.3f,.95f,-.6f},times[8]={-.4f,.7f,-.85f,.3f,.9f,-.6f,.15f,-.2f};
@@ -243,7 +289,7 @@ public:
   }
  }
 private:
- AudioProcessorValueTreeState& state;GlideMemory& previousPitch;uint64 serial=0;const ModulationBus& bus;SmoothedValue<double> pitch;Contour env,filterEnv,gate;FilterSlot a,b;HalfBand down;OscillatorBank oscillators;dsp::StateVariableTPTFilter<float> highpass;
+ AudioProcessorValueTreeState& state;ParameterReadCache parameterReads;GlideMemory& previousPitch;uint64 serial=0;const ModulationBus& bus;const ParamLayer* layer=nullptr;SmoothedValue<double> pitch;Contour env,filterEnv,gate;FilterSlot a,b;HalfBand down;OscillatorBank oscillators;dsp::StateVariableTPTFilter<float> highpass;
  float cutNow=0,cutBNow=0,lastL=0,lastR=0,tailL=0,tailR=0;bool fresh=true,pitched=false;
  double hz=440;float vel=0,wheel=0,unisonCents=0,voiceGain=1,lfoAge=0,bass=0,pan=0,dc=0;
  float pressure=0,pressureNow=0,lfoLast=0,manualLevel=0;double trigPhase=0,lfoOffset=0;bool held=false;

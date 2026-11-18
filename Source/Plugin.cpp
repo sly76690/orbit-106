@@ -20,12 +20,12 @@ struct Sound : SynthesiserSound {
 #include "Voice.h"
 #include "VoiceAllocator.h"
 class Orbit : public AudioProcessor, private AudioProcessorValueTreeState::Listener, private AudioProcessorListener {
+ struct Engine; // one sound: voices, LFO, effects (see below)
 public:
  AudioProcessorValueTreeState state;
  MidiKeyboardState keyboard;
- Orbit() : AudioProcessor(BusesProperties().withOutput("Stereo",AudioChannelSet::stereo(),true)), state(*this,nullptr,"OrbitState",parameters()), voices8(state,true), voices6(state,true) {
-  for(int i=0;i<8;++i){auto* voice=new Voice(state,previousEight,modulation);voice->setVoiceIndex(i);voice->setVintage(true);voices8.addVoice(voice);} voices8.addSound(new Sound()); voices8.setNoteStealingEnabled(true);
-  for(int i=0;i<6;++i){auto* voice=new Voice(state,previousSix,modulation);voice->setVoiceIndex(i);voices6.addVoice(voice);} voices6.addSound(new Sound());voices6.setNoteStealingEnabled(true);
+ Orbit() : AudioProcessor(BusesProperties().withOutput("Stereo",AudioChannelSet::stereo(),true)), state(*this,nullptr,"OrbitState",parameters()), main(state,nullptr), sequenceSound(state,&sequenceLayer) {
+  sequenceLayer.build(state,getParameters());
   for(auto* param:getParameters()) if(auto* identified=dynamic_cast<AudioProcessorParameterWithID*>(param)) state.addParameterListener(identified->paramID,this);
   state.state.setProperty("stateVersion",5,nullptr);
   for(auto& slot:ccTarget)slot.store(-1);addListener(this);
@@ -83,7 +83,7 @@ public:
    "reverbDamp","reverbColor","reverbMix","lfoManual","lfoTrig","atVolume","atLfo","atDrive",
    "osc2Tune","oscSync","vco2Low","vcoPwm",
    "phaserOn","phaserRate","phaserDepth","phaserFeedback","phaserMix","seqRec","seqRest","seqPlay",  // PHASER, SEQUENCER
-   "seqOvd"};                         // PHASER                                        // REVERB, EXPRESSION
+   "seqOvd","seqLive"};                         // PHASER                                        // REVERB, EXPRESSION
   // Short names for the host and controller displays (Push shows about a dozen characters).
   static String label(const String& id,const String& longName){
    static const std::map<String,String> names{
@@ -94,7 +94,7 @@ public:
     {"fattack","Flt Attack"},{"fdecay","Flt Decay"},{"fsustain","Flt Sustain"},{"frelease","Flt Release"},{"envLink","Flt Env Src"},{"envInvert","A Env Pol"},{"envPitch","Env>Pitch"},{"pwmSource","PWM Source"},
     {"rate","LFO Rate"},{"lfoDelay","LFO Delay"},{"lfoShape","LFO Wave"},{"lfoPitch","LFO Pitch"},{"wheelDepth","Wheel Vib"},{"bendRange","Bend Range"},{"bendFilter","Bend>Filter"},{"unisonSpread","Uni Spread"},
     {"filterBType","B Model"},{"cutoffB","B Freq"},{"resonanceB","B Reso"},{"envB","B Env"},{"slopeB","B Slope"},{"filterRoute","Routing"},{"filterBlend","A/B Mix"},{"voiceDrive","Drive Pre"},
-    {"mode","Voices"},{"voiceMode","Assign"},{"age","Age"},{"voiceWidth","Width"},{"hold","Hold"},{"chorusMode","Chorus"},{"chorus","Chorus Mix"},{"phaserOn","Phaser On"},{"seqRec","Seq Rec"},{"seqRest","Seq Rest"},{"seqPlay","Seq Play"},{"seqOvd","Seq Overdub"},{"phaserRate","Ph Rate"},{"phaserDepth","Ph Depth"},{"phaserFeedback","Ph Fdbk"},{"phaserMix","Ph Mix"},{"gain","Volume"},
+    {"mode","Voices"},{"voiceMode","Assign"},{"age","Age"},{"voiceWidth","Width"},{"hold","Hold"},{"chorusMode","Chorus"},{"chorus","Chorus Mix"},{"phaserOn","Phaser On"},{"seqRec","Seq Rec"},{"seqRest","Seq Rest"},{"seqPlay","Seq Play"},{"seqOvd","Seq Overdub"},{"seqLive","Seq Live"},{"phaserRate","Ph Rate"},{"phaserDepth","Ph Depth"},{"phaserFeedback","Ph Fdbk"},{"phaserMix","Ph Mix"},{"gain","Volume"},
     {"arpOn","Arp On"},{"arpSync","Arp Sync"},{"arpPattern","Arp Mode"},{"arpDivision","Arp Step"},{"arpOctaves","Arp Range"},{"arpTempo","Arp Tempo"},{"arpGate","Arp Gate"},{"fxDrive","Drive Post"},
     {"delayTime","Dly Time"},{"delaySync","Dly Sync"},{"delayFeedback","Dly Fdbk"},{"delayMod","Dly Mod"},{"delayMix","Dly Level"},{"reverbType","Rev Type"},{"reverbSize","Rev Size"},{"reverbDamp","Rev Damp"},
     {"reverbColor","Rev Color"},{"reverbMix","Rev Level"},{"velFilter","Vel>Filter"},{"atFilter","Press>Filt"},{"delayOn","Dly On"},{"reverbOn","Rev On"},{"lfoSync","LFO Sync"},{"lfoKeyTrig","LFO KeyTrig"},{"envLfoTrig","Env LFO Trig"},{"wheelFilter","Wheel>Filt"},{"lfoManual","LFO Manual"},{"atVolume","Press>Vol"},{"atLfo","Press>LFO"},{"atDrive","Press>Drive"},{"lfoTrig","LFO Trig"},{"masterTune","Master Tune"}};
@@ -194,6 +194,7 @@ public:
   keep(std::make_unique<AudioParameterBool>(ParameterID{"seqRest",1},label("seqRest","Seq Rest"),false));
   keep(std::make_unique<AudioParameterBool>(ParameterID{"seqPlay",1},label("seqPlay","Seq Play"),false));
   keep(std::make_unique<AudioParameterBool>(ParameterID{"seqOvd",1},label("seqOvd","Seq Overdub"),false)); // the REC key's second state
+  keep(std::make_unique<AudioParameterBool>(ParameterID{"seqLive",1},label("seqLive","Seq Live"),false)); // LIVE: while the sequence plays, the keys play over it with another sound
    AudioProcessorValueTreeState::ParameterLayout l;
    for(const char* id:hostPages)for(auto& parameter:made)if(parameter&&parameter->paramID==id)l.add(std::move(parameter));
    for(auto& parameter:made)if(parameter)l.add(std::move(parameter)); // anything not placed on a page goes last, never lost
@@ -236,7 +237,7 @@ public:
   if(!isPositiveAndBelow(index,getNumPrograms())) return;
   const auto& p=patches()[size_t(index)];
   // A patch change leaves the performance settings alone: output level, arpeggiator, hold, bend range.
-  static const StringArray performance{"gain","arpOn","arpSync","arpTempo","arpGate","arpDivision","arpPattern","arpOctaves","hold","bendRange","seqRec","seqRest","seqPlay","seqOvd"};
+  static const StringArray performance{"gain","arpOn","arpSync","arpTempo","arpGate","arpDivision","arpPattern","arpOctaves","hold","bendRange","seqRec","seqRest","seqPlay","seqOvd","seqLive"};
   for(auto* param:getParameters()){if(auto* identified=dynamic_cast<AudioProcessorParameterWithID*>(param))if(performance.contains(identified->paramID))continue;param->setValueNotifyingHost(param->getDefaultValue());}
   auto set=[&](const char* id,float value){auto* param=state.getParameter(id);param->setValueNotifyingHost(param->convertTo0to1(value));};
   set("mode",float(p.engine));set("cutoff",p.cutoff);set("resonance",p.resonance);set("attack",p.attack);set("decay",p.decay);set("sustain",p.sustain);set("release",p.release);set("wave",p.wave);set("sub",p.sub);set("detune",p.detune);set("chorus",p.chorus);set("env",p.amount);
@@ -256,16 +257,11 @@ public:
  const String getProgramName(int index) override {return isPositiveAndBelow(index,getNumPrograms())?patches()[size_t(index)].name:String();}
  void changeProgramName(int,const String&) override {}
  void prepareToPlay(double sr,int block) override {
-  blockCapacity=jmax(block,8192);chunkMidi.ensureSize(8192);silence.ensureSize(64);
-  driveBlock=jmax(1,block);drivePass.reset();drivePass.initProcessing(size_t(driveBlock));
-  arp.prepare(sr);hold.prepare();wasRecording=wasResting=wasOverdubbing=liveFresh=false;recordHeld.clearQuick();recordChord.clearQuick();previousSix=previousEight=0;modulation.lfo.assign(size_t(blockCapacity),0.f);modulation.phase.assign(modulation.lfo.size(),0.f);lfoPhase=0;
-  sampleRate=sr;echo.prepare(sr);reverb.prepare(sr);
-  voices8.setCurrentPlaybackSampleRate(sr); for(int i=0;i<voices8.getNumVoices();++i) static_cast<Voice*>(voices8.getVoice(i))->prepare(sr);
-  voices6.setCurrentPlaybackSampleRate(sr); for(int i=0;i<voices6.getNumVoices();++i) static_cast<Voice*>(voices6.getVoice(i))->prepare(sr);
-  ignoreUnused(block);chorus.prepare(sr);phaser.prepare({sr,uint32(blockCapacity),2});phaser.reset();
-  gain.reset(sr,0.02);gain.setCurrentAndTargetValue(state.getRawParameterValue("gain")->load());
+  blockCapacity=jmax(block,8192);chunkMidi.ensureSize(8192);
+  arp.prepare(sr);hold.prepare();sampleRate=sr;main.prepare(sr,block,blockCapacity);sequenceSound.prepare(sr,block,blockCapacity);
+  sequenceBuffer.setSize(2,blockCapacity);sequenceTail=0;wasLayered=false;wasRecording=wasResting=wasOverdubbing=liveFresh=false;recordHeld.clearQuick();recordChord.clearQuick();
  }
- void releaseResources() override {voices8.allNotesOff(0,false);voices6.allNotesOff(0,false);chorus.reset();phaser.reset();keyboard.reset();arp.reset();hold.reset();echo.reset();reverb.reset();previousSix=previousEight=0;}
+ void releaseResources() override {main.reset();sequenceSound.reset();keyboard.reset();arp.reset();hold.reset();}
  bool isBusesLayoutSupported(const BusesLayout& b) const override {return b.getMainOutputChannelSet()==AudioChannelSet::stereo();}
  // A block larger than prepared is played in pieces of the prepared size: nothing is ever allocated while playing.
  void processBlock(AudioBuffer<float>& buffer,MidiBuffer& midi) override {
@@ -276,7 +272,10 @@ public:
   midi.clear();
  }
  void processPiece(AudioBuffer<float>& buffer,MidiBuffer& midi){
-  ScopedNoDenormals noDenormals;buffer.clear();keyboard.processNextMidiBuffer(midi,0,buffer.getNumSamples(),true);
+  ScopedNoDenormals noDenormals;
+  bool restoredLive=false;
+  if(sequenceLayer.applyPending(restoredLive)){restoredSequenceLayer.store(restoredLive);sequenceLayerReady.store(restoredLive);main.reset();sequenceSound.reset();arp.reset();hold.reset();sequenceTail=0;wasLayered=false;wasRecording=wasResting=wasOverdubbing=liveFresh=false;recordHeld.clearQuick();recordChord.clearQuick();}
+  buffer.clear();keyboard.processNextMidiBuffer(midi,0,buffer.getNumSamples(),true);
   if(const int bend=screenPitch.exchange(-1);bend>=0)midi.addEvent(MidiMessage::pitchWheel(1,bend),0);
   if(const int press=screenPressure.exchange(-1);press>=0)midi.addEvent(MidiMessage::channelPressureChange(1,press),0); // trackpad force on the panel keyboard
   // MIDI learn and learned controls. The mod wheel, sustain, bank select and channel messages keep their own jobs.
@@ -324,38 +323,58 @@ public:
    if(!overdub&&wasOverdubbing&&liveFresh){sequence.updateRoot();liveFresh=false;}
    wasRecording=recording;wasOverdubbing=overdub;wasResting=rest;
    playingSequence=sequence;sequenceSteps.store(sequence.length);}
-  arp.process(midi,buffer.getNumSamples(),value("arpOn")>.5f||playing,bpm,division,playing?4:int(value("arpPattern")),int(value("arpOctaves"))+1,value("arpGate"),samplesToGrid,&playingSequence,overdub||editStep.load()>=0,overdub);
+  const bool live=playing&&value("seqLive")>.5f;
+  arp.process(midi,buffer.getNumSamples(),value("arpOn")>.5f||playing,bpm,division,playing?4:int(value("arpPattern")),int(value("arpOctaves"))+1,value("arpGate"),samplesToGrid,&playingSequence,overdub||editStep.load()>=0||live,overdub,live);
   if(arp.capturedCount>0){const SpinLock::ScopedLockType lock(sequenceLock);for(int i=0;i<arp.capturedCount;++i)sequence.merge(arp.capturedStep[size_t(i)],arp.capturedNote[size_t(i)],!liveFresh);
    sequenceSteps.store(sequence.length);}
-  int mode=state.getRawParameterValue("mode")->load()>0.5f?1:0;
-  voices8.updateMode();voices6.updateMode();
+  // LIVE: the sequence plays on its own sound, frozen when LIVE (or PLAY with LIVE on) started; the keys play the panel's.
+  const bool layered=live;
+  if(layered&&!wasLayered){if(!restoredSequenceLayer.exchange(false))sequenceLayer.capture();sequenceLayerReady.store(true);}
+  if(!layered){restoredSequenceLayer.store(false);sequenceLayerReady.store(false);}
+  if(!layered&&wasLayered)for(int ch=1;ch<=16;++ch)arp.sequenceOutput.addEvent(MidiMessage::allNotesOff(ch),0);
+  if(layered||wasLayered)sequenceTail=int(sampleRate*getTailLengthSeconds()); // the frozen sound rings on (release, echo, reverb) after LIVE ends
+  wasLayered=layered;
+  renderSound(main,buffer,midi);
+  if(sequenceTail>0&&buffer.getNumChannels()>=2){const int n=buffer.getNumSamples();sequenceBuffer.setSize(2,n,false,false,true);sequenceBuffer.clear();
+   renderSound(sequenceSound,sequenceBuffer,arp.sequenceOutput);
+   if(!layered){const float fadeSamples=float(sampleRate*.02);for(int i=0;i<n;++i){const float fade=jlimit(0.f,1.f,float(sequenceTail-i)/fadeSamples);for(int c=0;c<2;++c)sequenceBuffer.getWritePointer(c)[i]*=fade;}}
+   for(int c=0;c<2;++c)buffer.addFrom(c,0,sequenceBuffer,c,0,n);
+   // A safety ceiling after summing both sounds: each one's own limiter cannot protect the sum.
+   for(int c=0;c<2;++c)for(int i=0;i<n;++i){auto& x=buffer.getWritePointer(c)[i];constexpr float knee=.98f;const float a=std::abs(x);if(a>knee)x=std::copysign(knee+(1.f-knee)*std::tanh((a-knee)/(1.f-knee)),x);}
+   if(!layered)sequenceTail-=n;}
+  else arp.sequenceOutput.clear();
+ }
+ // One sound through its voices, LFO, effects and output level.
+ void renderSound(Engine& e,AudioBuffer<float>& buffer,MidiBuffer& midi){
+  int mode=e.value("mode")>0.5f?1:0;
+  e.voices8.updateMode();e.voices6.updateMode();
   // 6 <-> 8 VOICES: the notes of the engine left behind end with their own release while the other engine takes over.
-  if(mode!=lastMode) {if(lastMode>=0)(lastMode==0?voices6:voices8).allNotesOff(0,true);lastMode=mode;}
-  double lfoBpm=value("arpTempo");std::optional<double> lfoBeats;
+  if(mode!=e.lastMode) {if(e.lastMode>=0)(e.lastMode==0?e.voices6:e.voices8).allNotesOff(0,true);e.lastMode=mode;}
+  double lfoBpm=e.value("arpTempo");std::optional<double> lfoBeats;
   if(auto* playHead=getPlayHead()) if(auto position=playHead->getPosition()){if(auto hostBpm=position->getBpm())lfoBpm=*hostBpm;if(position->getIsPlaying())if(auto beats=position->getPpqPosition())lfoBeats=*beats;}
-  renderLfo(buffer.getNumSamples(),lfoBpm,lfoBeats);
-  (mode==0?voices6:voices8).renderNextBlock(buffer,midi,0,buffer.getNumSamples());
-  {auto& other=mode==0?voices8:voices6;bool ringing=false;for(int i=0;i<other.getNumVoices()&&!ringing;++i)ringing=other.getVoice(i)->isVoiceActive();
-   if(ringing){silence.clear();other.renderNextBlock(buffer,silence,0,buffer.getNumSamples());}}
-  chorus.process(buffer,int(value("chorusMode")),value("chorus"));
+  renderLfo(e,buffer.getNumSamples(),lfoBpm,lfoBeats);
+  (mode==0?e.voices6:e.voices8).renderNextBlock(buffer,midi,0,buffer.getNumSamples());
+  {auto& other=mode==0?e.voices8:e.voices6;bool ringing=false;for(int i=0;i<other.getNumVoices()&&!ringing;++i)ringing=other.getVoice(i)->isVoiceActive();
+   if(ringing){e.silence.clear();other.renderNextBlock(buffer,e.silence,0,buffer.getNumSamples());}}
+  e.chorus.process(buffer,int(e.value("chorusMode")),e.value("chorus"));
   // PHASER: always running, its mix brought to zero (smoothly) when it is off, so switching it never clicks.
-  if(buffer.getNumChannels()>=2){phaser.setRate(value("phaserRate"));phaser.setDepth(value("phaserDepth"));phaser.setFeedback(value("phaserFeedback"));
-   phaser.setCentreFrequency(900.f);phaser.setMix(value("phaserOn")>.5f?value("phaserMix"):0.f);
-   dsp::AudioBlock<float> block(buffer.getArrayOfWritePointers(),2,size_t(buffer.getNumSamples()));phaser.process(dsp::ProcessContextReplacing<float>(block));}
+  if(buffer.getNumChannels()>=2){e.phaser.setRate(e.value("phaserRate"));e.phaser.setDepth(e.value("phaserDepth"));e.phaser.setFeedback(e.value("phaserFeedback"));
+   e.phaser.setCentreFrequency(900.f);e.phaser.setMix(e.value("phaserOn")>.5f?e.value("phaserMix"):0.f);
+   dsp::AudioBlock<float> block(buffer.getArrayOfWritePointers(),2,size_t(buffer.getNumSamples()));e.phaser.process(dsp::ProcessContextReplacing<float>(block));}
   // Drive, then the echo.
   // POST drive at twice the sample rate, for the same reason as the voices: its overtones are filtered out, not folded back.
-  if(const float drive=value("fxDrive");drive>0&&buffer.getNumChannels()>=2){
+  if(const float drive=e.value("fxDrive");drive>0&&buffer.getNumChannels()>=2){
    dsp::AudioBlock<float> block(buffer.getArrayOfWritePointers(),2,size_t(buffer.getNumSamples()));
-   for(size_t done=0;done<block.getNumSamples();done+=size_t(driveBlock)){ // in pieces no longer than prepared for
-    auto piece=block.getSubBlock(done,jmin(size_t(driveBlock),block.getNumSamples()-done));auto up=drivePass.processSamplesUp(piece);
+   for(size_t done=0;done<block.getNumSamples();done+=size_t(e.driveBlock)){ // in pieces no longer than prepared for
+    auto piece=block.getSubBlock(done,jmin(size_t(e.driveBlock),block.getNumSamples()-done));auto up=e.drivePass.processSamplesUp(piece);
     for(size_t c=0;c<up.getNumChannels();++c){auto* samples=up.getChannelPointer(c);for(size_t i=0;i<up.getNumSamples();++i)samples[i]=std::tanh(samples[i]*(1+drive*9))/(1+drive*2);}
-    drivePass.processSamplesDown(piece);
+    e.drivePass.processSamplesDown(piece);
    }
   }
   // Delay time: the TIME knob when free, otherwise a note value at the host tempo (the arpeggio TEMPO knob when there is no host).
-  float delaySeconds=value("delayTime");
-  if(const int syncStep=int(value("delaySync"));syncStep>0) {
-   double tempo=value("arpTempo");
+  float delaySeconds=e.value("delayTime");
+  if(const int syncStep=int(e.value("delaySync"));syncStep>0) {
+   double tempo=e.value("arpTempo");
    if(auto* playHead=getPlayHead()) if(auto position=playHead->getPosition()) if(auto hostBpm=position->getBpm()) tempo=*hostBpm;
    static const double beats[]={0,2.,1.5,1.,2./3.,.75,.5,1./3.,.375,.25,1./6.}; // D = dotted, T = triplet
    double seconds=beats[jlimit(1,10,syncStep)]*60./jmax(20.,tempo);
@@ -363,17 +382,22 @@ public:
    delaySeconds=float(seconds);
   }
   // ON keys: off fades the effect out (as its LEVEL at zero would) and leaves every setting where it is.
-  echo.process(buffer,delaySeconds,value("delayFeedback"),value("delayOn")>.5f?value("delayMix"):0.f,value("delayMod"));
-  reverb.process(buffer,int(value("reverbType")),value("reverbSize"),value("reverbDamp"),value("reverbColor"),value("reverbOn")>.5f?value("reverbMix"):0.f);
-  gain.setTargetValue(state.getRawParameterValue("gain")->load());
+  e.echo.process(buffer,delaySeconds,e.value("delayFeedback"),e.value("delayOn")>.5f?e.value("delayMix"):0.f,e.value("delayMod"));
+  e.reverb.process(buffer,int(e.value("reverbType")),e.value("reverbSize"),e.value("reverbDamp"),e.value("reverbColor"),e.value("reverbOn")>.5f?e.value("reverbMix"):0.f);
+  e.gain.setTargetValue(e.value("gain"));
   // Output: untouched up to the knee, then rounded off towards full scale, so loud passages never clip but normal
   // levels keep all their punch (a saturation applied everywhere used to soften every note a little).
   const auto limit=[](float x){constexpr float knee=.7f;const float a=std::abs(x);if(a<=knee)return x;return std::copysign(knee+(1.f-knee)*std::tanh((a-knee)/(1.f-knee)),x);};
-  for(int i=0;i<buffer.getNumSamples();++i) {float g=gain.getNextValue();for(int c=0;c<buffer.getNumChannels();++c) buffer.setSample(c,i,limit(buffer.getSample(c,i)*g));}
+  for(int i=0;i<buffer.getNumSamples();++i) {float g=e.gain.getNextValue();for(int c=0;c<buffer.getNumChannels();++c) buffer.setSample(c,i,limit(buffer.getSample(c,i)*g));}
  }
  bool hasEditor() const override {return true;} AudioProcessorEditor* createEditor() override;
  void getStateInformation(MemoryBlock& dest) override {auto saved=state.copyState();saved.setProperty("sequence",sequenceText(),nullptr);saved.setProperty("program",currentProgram.load(),nullptr);saved.setProperty("modified",modified.load(),nullptr);auto xml=saved.createXml();
   auto* map=xml->createNewChildElement("MidiMap");for(int cc=0;cc<128;++cc)if(const int index=ccTarget[size_t(cc)].load();index>=0){auto* entry=map->createNewChildElement("Map");entry->setAttribute("cc",cc);entry->setAttribute("id",parameterId(index));}
+  if(state.getRawParameterValue("seqLive")->load()>.5f && (state.getRawParameterValue("seqPlay")->load()>.5f||state.getRawParameterValue("seqOvd")->load()>.5f)){
+   bool queued=false,queuedLive=false;const auto frozen=sequenceLayer.forSave(queued,queuedLive);const bool frozenReady=queued?queuedLive:sequenceLayerReady.load();
+   auto* live=xml->createNewChildElement("LiveSound");
+   for(auto* base:getParameters())if(auto* p=dynamic_cast<RangedAudioParameter*>(base)){auto* child=live->createNewChildElement("PARAM");child->setAttribute("id",p->paramID);child->setAttribute("value",frozenReady?sequenceLayer.get(frozen,state.getRawParameterValue(p->paramID)):state.getRawParameterValue(p->paramID)->load());}
+  }
   copyXmlToBinary(*xml,dest);}
  // ---- MIDI learn: one CC per control. Learning: touch a control on the panel, then move a knob on the controller.
  void startLearning(){lastTouched.store(-1);learning.store(true);}
@@ -391,11 +415,13 @@ public:
    if(auto* map=xml->getChildByName("MidiMap")){for(auto& slot:ccTarget)slot.store(-1);
     for(auto* entry:map->getChildIterator()){const int cc=entry->getIntAttribute("cc",-1);const int index=parameterIndex(entry->getStringAttribute("id"));if(isPositiveAndBelow(cc,128)&&index>=0)ccTarget[size_t(cc)].store(index);}
     xml->removeChildElement(map,true);}
+   std::unique_ptr<XmlElement> liveSound;
+   if(auto* live=xml->getChildByName("LiveSound")){if(!loadingPreset.load())liveSound=std::make_unique<XmlElement>(*live);xml->removeChildElement(live,true);}
    auto restored=ValueTree::fromXml(*xml);
    // A sound or preset changed on stage keeps the sequencer keys as they are; while the sequence runs it also keeps
    // the sequence and its clock, so the loop goes on with the new sound.
    if(loadingPreset.load()){auto value=[this](const String& id){return state.getRawParameterValue(id)->load();};const bool running=value("seqPlay")>.5f||value("seqOvd")>.5f;
-    StringArray kept{"seqRec","seqRest","seqPlay","seqOvd"};if(running){kept.addArray(StringArray{"arpTempo","arpDivision","arpGate","arpSync"});restored.removeProperty("sequence",nullptr);}
+    StringArray kept{"seqRec","seqRest","seqPlay","seqOvd","seqLive"};if(running){kept.addArray(StringArray{"arpTempo","arpDivision","arpGate","arpSync"});restored.removeProperty("sequence",nullptr);}
     for(const auto& id:kept){ValueTree child;for(auto c:restored)if(c.getProperty("id").toString()==id){child=c;break;}
      if(!child.isValid()){child=ValueTree("PARAM");child.setProperty("id",id,nullptr);restored.addChild(child,-1,nullptr);}
      child.setProperty("value",value(id),nullptr);}}
@@ -412,7 +438,14 @@ public:
    currentProgram.store(jlimit(0,getNumPrograms()-1,int(restored.getProperty("program",0))));for(auto* base:getParameters())if(auto* parameter=dynamic_cast<RangedAudioParameter*>(base)) {
    bool found=false;for(auto child:restored)if(child.getProperty("id").toString()==parameter->paramID){found=true;break;}
    if(!found){ValueTree child("PARAM");child.setProperty("id",parameter->paramID,nullptr);child.setProperty("value",parameter->convertFrom0to1(parameter->getDefaultValue()),nullptr);restored.addChild(child,-1,nullptr);}
-  }state.replaceState(restored);modified.store(bool(restored.getProperty("modified",false)));}}
+  }state.replaceState(restored);
+   // A session brings back the sequence's own LIVE sound; a sound or preset loaded on stage leaves it as it is.
+   if(!loadingPreset.load()){
+    auto frozen=sequenceLayer.panel();
+    if(liveSound)for(auto* child:liveSound->getChildIterator())if(auto* p=state.getParameter(child->getStringAttribute("id"))){const float value=float(child->getDoubleAttribute("value"));if(std::isfinite(value)){const auto& range=p->getNormalisableRange();sequenceLayer.assign(frozen,state.getRawParameterValue(p->paramID),jlimit(range.start,range.end,value));}}
+    sequenceLayer.queue(frozen,liveSound!=nullptr);
+   }
+   modified.store(bool(restored.getProperty("modified",false)));}}
 private:
  void parameterChanged(const String&,float) override {modified.store(true);}
  void audioProcessorParameterChanged(AudioProcessor*,int,float) override {}
@@ -420,32 +453,51 @@ private:
  void audioProcessorParameterChangeGestureBegin(AudioProcessor*,int index) override {lastTouched.store(index);} // the control just touched on the panel
  std::array<std::atomic<int>,128> ccTarget;std::atomic<bool> learning{false};std::atomic<int> lastTouched{-1};
  // The single LFO shared by all voices: free-running, one value per sample of the current block.
- void renderLfo(int count,double bpm,std::optional<double> beats) {
+ void renderLfo(Engine& e,int count,double bpm,std::optional<double> beats) {
   // Sized once in prepare: processBlock never hands over more than blockCapacity samples, so nothing is resized here.
-  jassert(count<=int(modulation.lfo.size()));count=jmin(count,int(modulation.lfo.size()));
-  const int shape=int(state.getRawParameterValue("lfoShape")->load());double step=state.getRawParameterValue("rate")->load()/sampleRate;
+  jassert(count<=int(e.modulation.lfo.size()));count=jmin(count,int(e.modulation.lfo.size()));
+  const int shape=int(e.value("lfoShape"));double step=e.value("rate")/sampleRate;
   // LFO SYNC: one cycle lasts a note value at the host tempo (the arpeggio TEMPO without a host); while the host plays,
   // the cycle is also lined up with its bars.
-  if(const int sync=int(state.getRawParameterValue("lfoSync")->load());sync>0){static const double quarters[]={0,16,8,4,2,1,.5,.25,2./3.,1./3.,1./6.};
+  if(const int sync=int(e.value("lfoSync"));sync>0){static const double quarters[]={0,16,8,4,2,1,.5,.25,2./3.,1./3.,1./6.};
    const double length=quarters[jlimit(1,10,sync)];step=jmax(20.,bpm)/60./length/sampleRate;
-   if(beats){double into=std::fmod(*beats/length,1.);if(into<0)into+=1.;lfoPhase=into;}}
-  modulation.shape=shape;modulation.step=step;
+   if(beats){double into=std::fmod(*beats/length,1.);if(into<0)into+=1.;e.lfoPhase=into;}}
+  e.modulation.shape=shape;e.modulation.step=step;
   // LFO MAN: tells the voices whether LFO TRIG is held, and for how long (samples, at the start of this block).
-  modulation.manual=state.getRawParameterValue("lfoManual")->load()>.5f;
-  if(modulation.manual&&state.getRawParameterValue("lfoTrig")->load()>.5f){modulation.manualAge=manualCount;manualCount+=count;}else{manualCount=0;modulation.manualAge=-1;}
+  e.modulation.manual=e.value("lfoManual")>.5f;
+  if(e.modulation.manual&&e.value("lfoTrig")>.5f){e.modulation.manualAge=e.manualCount;e.manualCount+=count;}else{e.manualCount=0;e.modulation.manualAge=-1;}
   for(int i=0;i<count;++i) {
-   const float t=float(lfoPhase);modulation.phase[size_t(i)]=t;modulation.lfo[size_t(i)]=ModulationBus::wave(shape,t);lfoPhase+=step;if(lfoPhase>=1)lfoPhase-=1;
+   const float t=float(e.lfoPhase);e.modulation.phase[size_t(i)]=t;e.modulation.lfo[size_t(i)]=ModulationBus::wave(shape,t);e.lfoPhase+=step;if(e.lfoPhase>=1)e.lfoPhase-=1;
   }
  }
- ModulationBus modulation;double lfoPhase=0,manualCount=0;
+ // ONE SOUND: voices, LFO, effects and output level. main plays the panel; sequenceSound plays a frozen copy of it (LIVE).
+ struct Engine {
+  Engine(AudioProcessorValueTreeState& s,const ParamLayer* frozen):state(s),parameterReads(s),layer(frozen),voices8(s,true,frozen),voices6(s,true,frozen){
+   for(int i=0;i<8;++i){auto* voice=new Voice(s,previousEight,modulation,frozen);voice->setVoiceIndex(i);voice->setVintage(true);voices8.addVoice(voice);} voices8.addSound(new Sound());voices8.setNoteStealingEnabled(true);
+   for(int i=0;i<6;++i){auto* voice=new Voice(s,previousSix,modulation,frozen);voice->setVoiceIndex(i);voices6.addVoice(voice);} voices6.addSound(new Sound());voices6.setNoteStealingEnabled(true);}
+  float value(const char* key) const {const auto* a=parameterReads.get(key);return layer!=nullptr?layer->get(a):a->load();}
+  void prepare(double sr,int block,int capacity){
+   driveBlock=jmax(1,block);drivePass.reset();drivePass.initProcessing(size_t(driveBlock));silence.ensureSize(64);
+   previousSix=previousEight=0;modulation.lfo.assign(size_t(capacity),0.f);modulation.phase.assign(modulation.lfo.size(),0.f);lfoPhase=0;
+   echo.prepare(sr);reverb.prepare(sr);
+   voices8.setCurrentPlaybackSampleRate(sr); for(int i=0;i<voices8.getNumVoices();++i) static_cast<Voice*>(voices8.getVoice(i))->prepare(sr);
+   voices6.setCurrentPlaybackSampleRate(sr); for(int i=0;i<voices6.getNumVoices();++i) static_cast<Voice*>(voices6.getVoice(i))->prepare(sr);
+   chorus.prepare(sr);phaser.prepare({sr,uint32(capacity),2});phaser.reset();
+   gain.reset(sr,0.02);gain.setCurrentAndTargetValue(value("gain"));}
+  void reset(){voices8.allNotesOff(0,false);voices6.allNotesOff(0,false);chorus.reset();phaser.reset();echo.reset();reverb.reset();previousSix=previousEight=0;lfoPhase=manualCount=0;}
+  AudioProcessorValueTreeState& state;ParameterReadCache parameterReads;const ParamLayer* layer;
+  GlideMemory previousSix,previousEight;ModulationBus modulation;double lfoPhase=0,manualCount=0;
+  VoiceAllocator voices8,voices6;EnsembleChorus chorus;dsp::Phaser<float> phaser;CharacterDelay echo;OrbitReverb reverb;
+  dsp::Oversampling<float> drivePass{2,1,dsp::Oversampling<float>::filterHalfBandPolyphaseIIR,true,false};int driveBlock=512;SmoothedValue<float> gain;int lastMode=-1;MidiBuffer silence;
+ };
  public: std::atomic<int> screenPitch{-1};
  public: std::atomic<int> screenPressure{-1}; // set by the panel keyboard (Force Touch), sent as channel pressure
  private:
  std::atomic<bool> modified{false};
  std::atomic<int> currentProgram{0};
- GlideMemory previousSix,previousEight;double sampleRate=44100;Arpeggiator arp;Arpeggiator::Sequence sequence;SpinLock sequenceLock;Array<int> recordHeld,recordChord;bool wasRecording=false,wasResting=false,wasOverdubbing=false,liveFresh=false;std::atomic<bool> loadingPreset{false};CharacterDelay echo;OrbitReverb reverb;NoteHold hold;
- int blockCapacity=8192;MidiBuffer chunkMidi,silence;
- VoiceAllocator voices8,voices6;EnsembleChorus chorus;dsp::Phaser<float> phaser;dsp::Oversampling<float> drivePass{2,1,dsp::Oversampling<float>::filterHalfBandPolyphaseIIR,true,false};int driveBlock=512;SmoothedValue<float> gain;int lastMode=-1;
+ double sampleRate=44100;Arpeggiator arp;Arpeggiator::Sequence sequence;SpinLock sequenceLock;Array<int> recordHeld,recordChord;bool wasRecording=false,wasResting=false,wasOverdubbing=false,liveFresh=false;std::atomic<bool> loadingPreset{false},restoredSequenceLayer{false},sequenceLayerReady{false};NoteHold hold;
+ int blockCapacity=8192;MidiBuffer chunkMidi;
+ ParamLayer sequenceLayer;Engine main,sequenceSound;AudioBuffer<float> sequenceBuffer;int sequenceTail=0;bool wasLayered=false;
 };
 #include "Editor.h"
 AudioProcessorEditor* Orbit::createEditor(){return new Editor(*this);}
