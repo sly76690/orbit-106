@@ -2,7 +2,7 @@
 #include "../Source/CinematicBank.h"
 
 static bool cinemaBankTests(){
- const auto names=CinematicBank::names();
+ const auto names=CinematicBank::names("MIDNIGHT SIGNALS");
  if(names.size()!=16){std::cerr<<"Midnight Signals: expected 16 sounds\n";return false;}
  const auto folder=juce::File::getCurrentWorkingDirectory().getChildFile("MidnightSignals-preview");
  if(folder.createDirectory().failed())return false;

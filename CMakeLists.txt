@@ -7,7 +7,7 @@ juce_add_plugin(Orbit106 ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Source/Assets/orb
 juce_add_binary_data(OrbitReference SOURCES design/neo-vintage/reference-approved.png Source/Assets/orbit-icon.png
   Source/Assets/skin/knob.png Source/Assets/skin/fader.png Source/Assets/skin/led.png
   Source/Assets/skin/index_amber.png Source/Assets/skin/index_teal.png Source/Assets/skin/index_neutral.png) # our rendered knob, fader cap and LED
-file(GLOB ORBIT_CINEMA_PRESETS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Presets/MidnightSignals/*.orbitpreset")
+file(GLOB ORBIT_CINEMA_PRESETS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Presets/MidnightSignals/*.orbitpreset" "${CMAKE_CURRENT_SOURCE_DIR}/Presets/NightTapes/*.orbitpreset") # embedded banks
 juce_add_binary_data(OrbitCinema HEADER_NAME CinemaData.h NAMESPACE OrbitCinemaData SOURCES ${ORBIT_CINEMA_PRESETS})
 target_link_libraries(Orbit106 PRIVATE OrbitReference OrbitCinema)
 target_sources(Orbit106 PRIVATE Source/Plugin.cpp)

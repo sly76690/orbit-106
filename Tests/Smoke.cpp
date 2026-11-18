@@ -11,11 +11,13 @@ static juce::AudioProcessorParameter* parameterOf(juce::AudioProcessor& p,const 
 #include "EngineFixes.h"
 #include "Phaser.h"
 #include "Sequencer.h"
+#include "NightTapes.h"
 int main() {
  juce::ScopedJuceInitialiser_GUI gui;
  if (!engineFixTests()) return 109;
  if (!phaserTests()) return 110;
  if (!sequencerTests()) return 111;
+ if (!nightTapesTests()) return 112;
  if (!auditRegression()) return 100;
  if (!oscillatorArchitecture()) return 101;
  if (!cinemaBankTests()) return 102;
