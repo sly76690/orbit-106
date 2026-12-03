@@ -5,6 +5,7 @@
 
 using namespace juce;
 #include "Arpeggiator.h"
+#include "SFMidi.h"
 #include "PresetStorage.h"
 #include "CinematicBank.h"
 #include "EnsembleChorus.h"
@@ -268,8 +269,8 @@ public:
   const int total=buffer.getNumSamples();if(total<=blockCapacity){processPiece(buffer,midi);return;}
   for(int done=0;done<total;done+=blockCapacity){const int count=jmin(blockCapacity,total-done);
    AudioBuffer<float> piece(buffer.getArrayOfWritePointers(),buffer.getNumChannels(),done,count);
-   chunkMidi.clear();chunkMidi.addEvents(midi,done,count,-done);processPiece(piece,chunkMidi);}
-  midi.clear();
+   chunkMidi.clear();chunkMidi.addEvents(midi,done,count,-done);pieceStart=done;processPiece(piece,chunkMidi);}
+  pieceStart=0;midi.clear();
  }
  void processPiece(AudioBuffer<float>& buffer,MidiBuffer& midi){
   ScopedNoDenormals noDenormals;
@@ -285,6 +286,11 @@ public:
    const int target=ccTarget[size_t(cc)].load();if(isPositiveAndBelow(target,getParameters().size()))getParameters()[target]->setValueNotifyingHost(float(message.getControllerValue())/127.f);
   }
   auto value=[this](const char* key){return state.getRawParameterValue(key)->load();};
+  // CAPTURE (.MID of what was played): the keys as played, before HOLD and the arpeggiator, on the host's beats.
+  {double tempo=value("arpTempo");std::optional<double> beat;
+   if(auto* playHead=getPlayHead())if(auto position=playHead->getPosition()){if(auto hostBpm=position->getBpm())tempo=*hostBpm;
+    if(position->getIsPlaying())if(auto ppq=position->getPpqPosition())beat=*ppq+pieceStart*jlimit(20.,300.,tempo)/(60.*sampleRate);}
+   capture.beginBlock(beat,tempo,sampleRate,buffer.getNumSamples());capture.add(midi);}
   hold.process(midi,value("hold")>.5f);
   double bpm=value("arpTempo"),samplesToGrid=-1;const int division=int(value("arpDivision"));
   if(value("arpSync")>.5f) if(auto* playHead=getPlayHead()) if(auto position=playHead->getPosition()) if(auto hostBpm=position->getBpm()) {
@@ -296,6 +302,7 @@ public:
     samplesToGrid=(into<halfSample||step-into<halfSample)?0.:(step-into)*60./bpm*sampleRate;
    }
   }
+  clockBpm.store(bpm); // the sequencer's tempo, for its .MID file
   // SEQUENCER. REC while stopped starts a new sequence: each time every key is up again, the keys pressed since become
   // one step; REST adds a silent step. REC while PLAY runs is OVERDUB: each key pressed joins the step being played.
   // EDIT (from the panel): the next note or chord replaces (or joins) the selected step, then the next step is selected.
@@ -491,12 +498,14 @@ private:
   dsp::Oversampling<float> drivePass{2,1,dsp::Oversampling<float>::filterHalfBandPolyphaseIIR,true,false};int driveBlock=512;SmoothedValue<float> gain;int lastMode=-1;MidiBuffer silence;
  };
  public: std::atomic<int> screenPitch{-1};
+ public: sfmidi::PlayCapture capture; // .MID of what was played (the panel's CAPTURE key)
+ public: std::atomic<double> clockBpm{120}; // the arpeggiator / sequencer clock last used
  public: std::atomic<int> screenPressure{-1}; // set by the panel keyboard (Force Touch), sent as channel pressure
  private:
  std::atomic<bool> modified{false};
  std::atomic<int> currentProgram{0};
  double sampleRate=44100;Arpeggiator arp;Arpeggiator::Sequence sequence;SpinLock sequenceLock;Array<int> recordHeld,recordChord;bool wasRecording=false,wasResting=false,wasOverdubbing=false,liveFresh=false;std::atomic<bool> loadingPreset{false},restoredSequenceLayer{false},sequenceLayerReady{false};NoteHold hold;
- int blockCapacity=8192;MidiBuffer chunkMidi;
+ int blockCapacity=8192,pieceStart=0;MidiBuffer chunkMidi;
  ParamLayer sequenceLayer;Engine main,sequenceSound;AudioBuffer<float> sequenceBuffer;int sequenceTail=0;bool wasLayered=false;
 };
 #include "Editor.h"

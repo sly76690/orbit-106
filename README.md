@@ -85,3 +85,12 @@ Compilation Apple Silicon arm64. Pas de signature Developer ID ni de notarisatio
 - Passer de 6 à 8 voix (ou l'inverse) laisse les notes en cours finir sur leur release au lieu de les couper.
 - Delay synchronisé : la valeur de note choisie est jouée exactement jusqu'à 4 s (ligne de retard allongée).
 - Tests : `Tests/EngineFixes.h`.
+
+## .MID (v0.2.0)
+
+Deux touches qui sortent des fichiers MIDI, à glisser vers le DAW (SlyDAW, Ableton, Logic) ou à cliquer (fichier posé sur le Bureau et montré dans le Finder) :
+
+- **SEQUENCE EDIT → .MID** : la séquence telle qu'elle joue sans touche tenue (lignes SEQ et OVD), au STEP, au GATE et au tempo de l'horloge.
+- **CAPTURE .MID** (au-dessus de OCT +) : ce qui vient d'être joué au clavier, toujours gardé sans rien armer, depuis le dernier silence d'au moins 4 s. DAW en lecture : le fichier commence à la mesure de la première note. Les touches sont prises avant HOLD et l'arpégiateur.
+
+Brique commune `Source/SFMidi.h` : le même fichier dans tous les synthés SF Instruments (Octant, Orbit 106, Vantage, Nocturne…) ; une correction se fait dans un projet puis le fichier est recopié à l'identique.

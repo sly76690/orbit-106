@@ -3,6 +3,7 @@
 #include <cmath>
 #include "../Source/Arpeggiator.h"
 #include "../Source/PresetStorage.h"
+#include "SFMidiTests.h"
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter();
 static juce::AudioProcessorParameter* parameterOf(juce::AudioProcessor& p,const char* id){for(auto* b:p.getParameters())if(auto* r=dynamic_cast<juce::RangedAudioParameter*>(b))if(r->paramID==id)return b;return nullptr;}
 #include "AuditRegression.h"
@@ -15,6 +16,7 @@ static juce::AudioProcessorParameter* parameterOf(juce::AudioProcessor& p,const 
 #include "LiveRegression.h"
 int main() {
  juce::ScopedJuceInitialiser_GUI gui;
+ if (!sfmidiTests()) return 110;
  if (!engineFixTests()) return 109;
  if (!phaserTests()) return 110;
  if (!sequencerTests()) return 111;
