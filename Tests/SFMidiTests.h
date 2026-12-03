@@ -1,5 +1,9 @@
 #pragma once
 // SF MIDI: the sequence and the played take as MIDI files (Source/SFMidi.h, Arpeggiator::Sequence::toMidi).
+#if __has_include("../Source/Arpeggiator.h") // the chord sequencer (Octant, Orbit 106, Vantage, Nocturne, Opera; not Oxide)
+#include "../Source/Arpeggiator.h"
+#define SFMIDI_HAS_SEQUENCE 1
+#endif
 #include "../Source/SFMidi.h"
 namespace sfmiditest {
 using namespace juce;
@@ -11,10 +15,12 @@ static std::vector<SfmidiNote> sfmidiNotesOf(const MidiFile& f){std::vector<Sfmi
 static double sfmidiEot(const MidiFile& f){auto* t=f.getTrack(0);for(int i=0;i<t->getNumEvents();++i)if(t->getEventPointer(i)->message.isEndOfTrackMetaEvent())return t->getEventPointer(i)->message.getTimeStamp();return -1;}
 inline bool sfmidiTests(){
 
+#if SFMIDI_HAS_SEQUENCE
  // 1. sequence: C-E-G, rest, D at 1/16, gate .5
  {Arpeggiator::Sequence q;int c[]={60,64,67};q.add(c,3);q.add(nullptr,0);int d[]={62};q.add(d,1);
   auto f=q.toMidi(.25,.5f,120,"t");auto n=sfmidiNotesOf(f);SFMIDI_CHECK(n.size()==4);SFMIDI_CHECK(f.getTimeFormat()==960);
   SFMIDI_CHECK(n[0].on==0&&n[0].off==120);SFMIDI_CHECK(n[3].note==62&&n[3].on==480&&n[3].off==600);SFMIDI_CHECK(sfmidiEot(f)==720);}
+#endif
  // 2. capture, free clock 120 BPM at 48 kHz (512 samples = 1/3 ... beats)
  const double sr=48000;const int bs=480; // 480 samples = 0.01 s = 0.02 beat at 120
  {sfmidi::PlayCapture cap;int block=0;
